@@ -72,6 +72,15 @@ class Settings(BaseSettings):
     # ---- Agent / 工具调用 ----
     # 一次 Agent 请求最多让模型「想一想 -> 调工具」几轮，防止无限循环
     agent_max_steps: int = 6
+    # 一次 Agent 请求的总时长上限（秒）：从开始到出最终回答，超时直接中止。
+    # agent_max_steps 管「最多几轮」，这个管「最多多久」，两者一起防死循环。
+    agent_timeout_s: float = 60.0
+    # 循环检测：同一轮 Agent 运行里，同一个工具 + 完全相同的参数最多出现几次。
+    # 超过这个次数说明模型在原地打转（比如反复用错参数调同一个工具），直接停下。
+    # 2 表示：第 1 次正常、第 2 次警告、第 3 次判定为循环。
+    agent_max_repeat_calls: int = 2
+    # 接上会话时，最多把最近多少条历史消息带进 Agent 的上下文
+    agent_history_limit: int = 10
     # 单个工具执行超过多少秒算超时（超时结果会作为错误回传给模型）
     tool_timeout_s: float = 5.0
     # 单个工具结果最多返回多少字符，超出就截断，避免把上下文撑爆
