@@ -13,7 +13,10 @@ import asyncio
 import logging
 import random
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
+from uuid import uuid4
 
 import openai
 from openai import AsyncOpenAI, OpenAI
@@ -164,6 +167,117 @@ async def astream(
             delay = _backoff_delay(attempt)
             logger.warning(
                 "LLM 调用失败，%.2fs 后重试（第 %d/%d 次）：%s",
+                delay,
+                attempt + 1,
+                retries,
+                type(exc).__name__,
+            )
+            await asyncio.sleep(delay)
+            attempt += 1
+
+
+# ---------------------------------------------------------------------------
+# W5：非流式调用（工具调用 / 结构化输出都用它）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """模型说「我想调用某个工具」时的一条请求。
+
+    注意：模型只是给出「名字 + 参数 JSON 字符串」，真正执行权在我们的代码里。
+    """
+
+    id: str  # 本轮工具调用的唯一编号，回传结果时要原样带上
+    name: str
+    arguments: str  # 模型生成的 JSON 字符串，可能不合法，需要我们自己校验
+
+
+@dataclass(frozen=True, slots=True)
+class LLMResponse:
+    """一次非流式回复：要么是最终文字 content，要么带 tool_calls。"""
+
+    content: str
+    tool_calls: tuple[ToolCall, ...] = ()
+
+
+async def _open_completion(
+    messages: list[ChatCompletionMessageParam],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    response_format: dict[str, Any] | None = None,
+    temperature: float = 0.2,
+):
+    """真正发起一次非流式请求（测试里 monkeypatch 这个函数）。"""
+    s = get_settings()
+    kwargs: dict[str, Any] = {
+        "model": s.llm_model,
+        "messages": messages,
+        "temperature": temperature,
+    }
+    if tools:
+        kwargs["tools"] = tools
+    if response_format is not None:
+        kwargs["response_format"] = response_format
+    return await get_async_client().chat.completions.create(**kwargs)
+
+
+def _to_llm_response(resp: Any) -> LLMResponse:
+    """把 openai SDK 的响应对象整理成我们自己的 LLMResponse。"""
+    message = resp.choices[0].message
+    calls: list[ToolCall] = []
+    for item in getattr(message, "tool_calls", None) or []:
+        function = getattr(item, "function", None)
+        calls.append(
+            ToolCall(
+                id=str(getattr(item, "id", None) or f"call_{uuid4().hex[:8]}"),
+                name=str(getattr(function, "name", "") or ""),
+                arguments=str(getattr(function, "arguments", "") or ""),
+            )
+        )
+    return LLMResponse(content=message.content or "", tool_calls=tuple(calls))
+
+
+async def acomplete(
+    messages: list[ChatCompletionMessageParam],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    response_format: dict[str, Any] | None = None,
+    temperature: float = 0.2,
+    timeout_s: float | None = None,
+    max_retries: int | None = None,
+    semaphore: asyncio.Semaphore | None = None,
+) -> LLMResponse:
+    """非流式补全：返回文字内容或工具调用请求。
+
+    与 astream 共用同一套信号量、超时和指数退避重试：
+    非流式请求没有「吐了一半」的问题，所以只要异常可重试就可以整体重试。
+    """
+    s = get_settings()
+    timeout = timeout_s if timeout_s is not None else s.llm_timeout_s
+    retries = max_retries if max_retries is not None else s.llm_max_retries
+    sem = semaphore if semaphore is not None else _get_semaphore()
+
+    attempt = 0
+    while True:
+        try:
+            async with sem:
+                async with asyncio.timeout(timeout):
+                    resp = await _open_completion(
+                        messages,
+                        tools=tools,
+                        response_format=response_format,
+                        temperature=temperature,
+                    )
+            return _to_llm_response(resp)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if attempt >= retries or not _is_retryable(exc):
+                raise
+            delay = _backoff_delay(attempt)
+            logger.warning(
+                "LLM 非流式调用失败，%.2fs 后重试（第 %d/%d 次）：%s",
                 delay,
                 attempt + 1,
                 retries,
