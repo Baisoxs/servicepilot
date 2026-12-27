@@ -12,7 +12,7 @@ PORT    ?= 8000
 COMPOSE ?= docker compose -f infra/docker-compose.yml
 
 .DEFAULT_GOAL := help
-.PHONY: help install dev web agent up down restart logs ps test lint fmt typecheck check clean
+.PHONY: help install dev web agent agent-w6 up down restart logs ps test lint fmt typecheck check clean
 
 help:
 	@echo "ServicePilot - available targets"
@@ -20,6 +20,7 @@ help:
 	@echo "  make dev        run API locally with reload, port $(PORT)"
 	@echo "  make web        run Streamlit UI locally, port 8501"
 	@echo "  make agent      interactive W5 agent demo (terminal)"
+	@echo "  make agent-w6   W6 LangGraph agent demo with step events (terminal)"
 	@echo "  make up         start compose stack (api/postgres/redis/minio)"
 	@echo "  make down       stop and remove compose stack"
 	@echo "  make restart    restart compose stack"
@@ -43,6 +44,9 @@ web:
 
 agent:
 	$(PYTHON) scripts/w5_agent_demo.py
+
+agent-w6:
+	$(PYTHON) scripts/w6_agent_demo.py
 
 up:
 	$(COMPOSE) up -d --build

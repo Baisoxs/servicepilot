@@ -59,6 +59,7 @@ def init_state() -> None:
         "conversations": [],
         "current_conv": None,
         "messages": [],
+        "agent_mode": False,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -127,6 +128,100 @@ def stream_chat(conversation_id: str, message: str):
             yield event["delta"]
 
 
+def stream_agent_events(conversation_id: str, message: str):
+    """调用 /v1/agent/chat，把 SSE 拆成一个个事件 dict（route / tool_start / ...）。"""
+    headers = {"Authorization": f"Bearer {st.session_state.token}"}
+    payload = {"conversation_id": conversation_id, "message": message}
+
+    with get_client().stream("POST", "/v1/agent/chat", json=payload, headers=headers) as resp:
+        if resp.is_error:
+            resp.read()
+            resp.raise_for_status()
+
+        for line in resp.iter_lines():
+            if not line or not line.startswith("data: "):
+                continue
+
+            data = line.removeprefix("data: ")
+            if data == "[DONE]":
+                break
+            yield json.loads(data)
+
+
+def describe_agent_event(event: dict) -> str | None:
+    """把一个 Agent 事件翻译成给人看的一行步骤说明。"""
+    kind = event.get("type")
+    if kind == "route":
+        if event.get("needs_retrieval"):
+            query = event.get("search_query", "")
+            reason = event.get("reason", "")
+            return f"🧭 **路由判断**：需要先检索知识库（检索词：{query}）—— {reason}"
+        return f"🧭 **路由判断**：不需要检索知识库—— {event.get('reason', '')}"
+    if kind == "model_tool_calls":
+        names = "、".join(str(call.get("name", "")) for call in event.get("calls", []))
+        return f"🤔 **模型决定调用工具**（第 {event.get('step')} 轮）：{names}"
+    if kind == "tool_start":
+        return f"🔧 **调用工具** `{event.get('name')}`，参数 `{event.get('arguments', '')}`"
+    if kind == "tool_result":
+        ok = bool(event.get("ok"))
+        status = "成功" if ok else "失败"
+        output = str(event.get("output", ""))
+        if len(output) > 300:
+            output = output[:300] + "…"
+        mark = "✅" if ok else "❌"
+        return f"{mark} **工具结果** `{event.get('name')}`：{status}，`{output}`"
+    if kind == "ticket_decision":
+        if event.get("needs_ticket"):
+            return (
+                f"🎫 **建单判断**：需要建单「{event.get('title', '')}」—— {event.get('reason', '')}"
+            )
+        return f"🎫 **建单判断**：不需要建单—— {event.get('reason', '')}"
+    if kind == "error":
+        return f"⚠️ **出错**：{event.get('message', '')}"
+    return None
+
+
+def show_agent_reply(conversation_id: str, prompt: str) -> str | None:
+    """消费 Agent 事件流：步骤边到边显示，最后写出回答；失败返回 None。"""
+    final_reply = ""
+    had_error = False
+    step_count = 0
+    with st.status("Agent 正在处理…", expanded=True) as status:
+        try:
+            for event in stream_agent_events(conversation_id, prompt):
+                kind = event.get("type")
+                if kind == "final":
+                    final_reply = str(event.get("content") or "")
+                    continue
+                line = describe_agent_event(event)
+                if line:
+                    status.write(line)
+                    step_count += 1
+                if kind == "error":
+                    had_error = True
+        except httpx.HTTPStatusError as exc:
+            status.update(label="Agent 请求失败", state="error")
+            back_to_login_if_expired(exc)
+            st.error(read_error(exc))
+            return None
+        except (httpx.HTTPError, RuntimeError) as exc:
+            status.update(label="Agent 请求失败", state="error")
+            st.error(f"对话失败：{exc}")
+            return None
+
+        if had_error:
+            status.update(label="Agent 处理出错", state="error", expanded=True)
+        elif step_count:
+            status.update(label=f"Agent 步骤（{step_count} 步）", state="complete", expanded=False)
+        else:
+            status.update(label="Agent 直接回答", state="complete", expanded=False)
+
+    if had_error:
+        return None
+    st.markdown(final_reply or "（没有返回内容）")
+    return final_reply
+
+
 # ---------- 页面 ----------
 
 
@@ -182,6 +277,8 @@ def show_chat() -> None:
     with st.sidebar:
         st.caption(f"当前用户：{st.session_state.email}")
 
+        st.toggle("🤖 Agent 模式（工具调用 + 显示步骤）", key="agent_mode")
+
         if st.button("＋ 新建会话"):
             try:
                 new_conversation()
@@ -230,15 +327,20 @@ def show_chat() -> None:
         st.write(prompt)
 
     with st.chat_message("assistant"):
-        try:
-            reply = st.write_stream(stream_chat(conv_id, prompt))
-        except httpx.HTTPStatusError as exc:
-            back_to_login_if_expired(exc)
-            st.error(read_error(exc))
-            return
-        except (httpx.HTTPError, RuntimeError) as exc:
-            st.error(f"对话失败：{exc}")
-            return
+        if st.session_state.agent_mode:
+            reply = show_agent_reply(conv_id, prompt)
+            if reply is None:
+                return
+        else:
+            try:
+                reply = st.write_stream(stream_chat(conv_id, prompt))
+            except httpx.HTTPStatusError as exc:
+                back_to_login_if_expired(exc)
+                st.error(read_error(exc))
+                return
+            except (httpx.HTTPError, RuntimeError) as exc:
+                st.error(f"对话失败：{exc}")
+                return
 
     st.session_state.messages.append({"role": "user", "content": prompt})
     st.session_state.messages.append({"role": "assistant", "content": reply})
