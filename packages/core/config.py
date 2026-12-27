@@ -69,6 +69,20 @@ class Settings(BaseSettings):
     # SSE 心跳间隔：超过这个秒数没有新数据，就发一行注释保活
     sse_heartbeat_s: float = 15.0
 
+    # ---- Agent / 工具调用 ----
+    # 一次 Agent 请求最多让模型「想一想 -> 调工具」几轮，防止无限循环
+    agent_max_steps: int = 6
+    # 单个工具执行超过多少秒算超时（超时结果会作为错误回传给模型）
+    tool_timeout_s: float = 5.0
+    # 单个工具结果最多返回多少字符，超出就截断，避免把上下文撑爆
+    tool_max_result_chars: int = 2000
+    # 结构化输出解析失败时最多尝试几次（包含第一次）
+    structured_max_attempts: int = 3
+    # 是否让供应商用 json_schema 严格约束输出。
+    # DeepSeek 等兼容接口默认只支持 json_object，所以默认关闭；
+    # 换到支持 json_schema 的供应商时可以设成 true。
+    structured_use_json_schema: bool = False
+
 
 @lru_cache
 def get_settings() -> Settings:
