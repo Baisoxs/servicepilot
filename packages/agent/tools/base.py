@@ -88,6 +88,11 @@ class Tool(Generic[ArgsT]):
 
     name / description / parameters 三样就是模型的「说明书」：
     描述写清楚「什么时候用、什么时候别用、参数是什么意思」，模型才少犯错。
+
+    requires_approval 是「安全标记」：True 表示这个工具会修改数据/资金等，
+    执行前必须先暂停图、由人审批（W7 的 interrupt 人工审批）。
+    它是服务端策略，不放进发给模型的 tools 清单里——模型只知道自己想调，
+    同不同意由人决定。
     """
 
     def __init__(
@@ -99,6 +104,7 @@ class Tool(Generic[ArgsT]):
         handler: Handler[ArgsT],
         timeout_s: float | None = None,
         max_result_chars: int | None = None,
+        requires_approval: bool = False,
     ) -> None:
         self.name = name
         self.description = description
@@ -106,6 +112,7 @@ class Tool(Generic[ArgsT]):
         self.handler = handler
         self.timeout_s = timeout_s
         self.max_result_chars = max_result_chars
+        self.requires_approval = requires_approval
 
     def parameters_schema(self) -> dict[str, Any]:
         """从 Pydantic 模型生成 JSON Schema（字段、类型、枚举、必填、示例都在里面）。"""

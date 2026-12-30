@@ -104,8 +104,9 @@ def _snippet(content: str, limit: int = 280) -> str:
     return content[:limit] + "…"
 
 
-async def _search_docs(_ctx: ToolContext, args: SearchDocsArgs) -> dict[str, Any]:
-    query_tokens = _tokens(args.query)
+def search_knowledge(query: str, top_k: int = 3) -> dict[str, Any]:
+    """在本地迷你知识库里检索，返回最相关的 top_k 条文档（工具和 MCP server 共用）。"""
+    query_tokens = _tokens(query)
     scored: list[tuple[int, _Doc]] = []
     for doc in _KNOWLEDGE_BASE:
         score = _score(query_tokens, doc)
@@ -130,9 +131,13 @@ async def _search_docs(_ctx: ToolContext, args: SearchDocsArgs) -> dict[str, Any
                 "snippet": _snippet(doc.content),
                 "score": score,
             }
-            for score, doc in scored[: args.top_k]
+            for score, doc in scored[:top_k]
         ]
     }
+
+
+async def _search_docs(_ctx: ToolContext, args: SearchDocsArgs) -> dict[str, Any]:
+    return search_knowledge(args.query, args.top_k)
 
 
 search_docs_tool = Tool[SearchDocsArgs](

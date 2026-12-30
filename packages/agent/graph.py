@@ -20,6 +20,8 @@
 - model_tool_calls {step, calls: [{id, name}]}
 - tool_start       {step, tool_call_id, name, arguments}
 - tool_result      {step, tool_call_id, name, ok, output}
+- approval_required {step, tool_call_id, name, arguments, interrupt_id}
+                   （HITL：危险工具暂停在图中间，等人审批后 resume 才继续）
 - ticket_decision  {needs_ticket, title, description, reason}
 - final            {content, stopped_reason, needs_ticket, llm_calls}
 - error            {message}（只在整轮超时时由 stream_ticket_agent 发出）
@@ -43,11 +45,13 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
-from langgraph.types import Send
+from langgraph.types import Command, Interrupt, Send, interrupt
 
+from packages.agent.checkpoint import get_checkpointer
 from packages.agent.loop import AGENT_SYSTEM_PROMPT, ToolCallRecord
 from packages.agent.schemas import RouteDecision, TicketDecision
 from packages.agent.state import AgentContext, AgentState
@@ -201,6 +205,30 @@ def _stop_update(answer: str, reason: str, steps: int) -> dict[str, Any]:
     }
 
 
+def _parse_approval(value: Any) -> tuple[bool, str]:
+    """把 Command(resume=...) 送回来的审批结果解析成 (是否通过, 审批备注)。
+
+    约定格式：{"approved": True/False, "comment": "..."}，也接受直接的 bool。
+    格式不对一律按「拒绝」处理——危险操作的安全默认是宁可不执行。
+    """
+    if isinstance(value, bool):
+        return value, ""
+    if isinstance(value, Mapping):
+        approved = value.get("approved")
+        if isinstance(approved, bool):
+            comment = value.get("comment") or value.get("reason") or ""
+            return approved, str(comment).strip()
+    return False, str(value or "").strip()
+
+
+def _approval_event(item: Interrupt) -> dict[str, Any]:
+    """把 LangGraph 的 Interrupt 对象转成 SSE 事件 dict（interrupt() 里放的 payload + id）。"""
+    payload = dict(item.value) if isinstance(item.value, Mapping) else {"detail": item.value}
+    payload.setdefault("type", "approval_required")
+    payload["interrupt_id"] = item.id
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # 节点
 # ---------------------------------------------------------------------------
@@ -340,6 +368,11 @@ async def run_tool_node(payload: dict[str, Any], runtime: Runtime[AgentContext])
 
     同一轮多个工具调用时，条件边会用 Send 为每个调用各派发一份 payload，
     LangGraph 会并行执行多个 run_tool 分支。
+
+    人工审批（HITL）：工具标了 requires_approval 时，先 interrupt() 暂停整张图，
+    把请求推给前端；等人工通过 Command(resume=...) 送决定回来后再继续。
+    注意 LangGraph 恢复时会把整个节点从头重跑，所以 interrupt 必须在
+    writer(tool_start) 之前——暂停那次不发 tool_start，恢复后才发。
     """
     ctx = runtime.context
     call = payload["tool_call"]
@@ -347,6 +380,43 @@ async def run_tool_node(payload: dict[str, Any], runtime: Runtime[AgentContext])
     name = str(call.get("name") or "")
     tool_call_id = str(call.get("id") or f"call_{uuid4().hex[:8]}")
     raw_args = _raw_arguments(call)
+    tool = ctx.registry.get(name)
+
+    if tool is not None and tool.requires_approval:
+        decision = interrupt(
+            {
+                "type": "approval_required",
+                "step": step,
+                "tool_call_id": tool_call_id,
+                "name": name,
+                "arguments": raw_args,
+            }
+        )
+        approved, comment = _parse_approval(decision)
+        if not approved:
+            reason = "人工审批未通过，操作没有执行。"
+            if comment:
+                reason += f"审批备注：{comment}"
+            result = ToolResult.failure(
+                reason,
+                hint="不要重复调用这个工具；请如实告知用户该操作未获批准，并询问是否需要其他帮助。",
+            )
+            record = ToolCallRecord(
+                step=step,
+                tool_call_id=tool_call_id,
+                name=name,
+                arguments=raw_args,
+                ok=False,
+                output=result.content,
+            )
+            get_stream_writer()(_record_event(record))
+            return {
+                "messages": [
+                    ToolMessage(content=result.content, tool_call_id=tool_call_id, name=name),
+                ],
+                "tool_records": [record],
+            }
+
     writer = get_stream_writer()
     writer(
         {
@@ -358,7 +428,6 @@ async def run_tool_node(payload: dict[str, Any], runtime: Runtime[AgentContext])
         }
     )
 
-    tool = ctx.registry.get(name)
     if tool is None:
         result = ToolResult.failure(
             f"未知工具：{name}",
@@ -514,8 +583,12 @@ def route_after_decide(state: AgentState) -> str:
 # ---------------------------------------------------------------------------
 
 
-def build_agent_graph():
-    """组装并编译图。节点与边的连接关系一目了然，复习时先看这个函数。"""
+def build_agent_graph(checkpointer: BaseCheckpointSaver | None = None):
+    """组装并编译图。节点与边的连接关系一目了然，复习时先看这个函数。
+
+    传入 checkpointer 后，每次运行必须通过 config 里的 thread_id 告诉图「存档到哪个会话」；
+    不传（None）则图只在内存里跑，状态跑完即丢，和 W6 一样。
+    """
     builder = StateGraph(AgentState, context_schema=AgentContext)
     builder.add_node("classify", classify_node)
     builder.add_node("retrieve", retrieve_node)
@@ -531,13 +604,17 @@ def build_agent_graph():
     builder.add_edge("run_tool", "agent")
     builder.add_conditional_edges("decide_ticket", route_after_decide, ["create_ticket", END])
     builder.add_edge("create_ticket", END)
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)
 
 
-@lru_cache
-def get_agent_graph():
-    """编译一次反复用：图本身无状态，每次请求的差异都在 state 和 context 里。"""
-    return build_agent_graph()
+@lru_cache(maxsize=16)
+def get_agent_graph(checkpointer: BaseCheckpointSaver | None = None):
+    """编译一次反复用：图本身无状态，每次请求的差异都在 state 和 context 里。
+
+    按 checkpointer 缓存：不传时缓存「无存档版」；传了 Postgres checkpointer 时
+    每个连接池对应的图各缓存一份（池按事件循环重建，旧条目会被 maxsize 挤掉）。
+    """
+    return build_agent_graph(checkpointer=checkpointer)
 
 
 def build_initial_state(
@@ -588,10 +665,46 @@ class AgentRunResult:
     llm_calls: int
     stopped_reason: str | None = None
     needs_ticket: bool = False
+    interrupted: bool = False
+    approval_request: dict[str, Any] | None = None
+
+
+async def _resolve_graph_and_config(
+    thread_id: str | None,
+) -> tuple[Any, dict[str, Any] | None]:
+    """不传 thread_id：内存版图，不存档；传了：带 Postgres checkpointer 的图 + thread 配置。
+
+    thread_id 就是「存档槽位」的名字：同一 thread_id 的多次运行共用一份 checkpoint。
+    """
+    if thread_id is None:
+        return get_agent_graph(), None
+    checkpointer = await get_checkpointer()
+    config = {"configurable": {"thread_id": thread_id}}
+    return get_agent_graph(checkpointer), config
+
+
+def _build_graph_input(
+    question: str | None,
+    history: Sequence[Mapping[str, Any]] | None,
+    system: str | None,
+    resume: Any,
+    thread_id: str | None,
+) -> tuple[Any, str | None]:
+    """决定这次喂给图的是什么：新问题 -> 初始 state；审批决定 -> Command(resume=...)。
+
+    返回 (graph_input, error_message)，error_message 非 None 表示参数不合法。
+    """
+    if resume is not None:
+        if thread_id is None:
+            return None, "resume 必须和 thread_id 一起传（要靠 thread_id 找到暂停时的存档）"
+        return Command(resume=resume), None
+    if question is None:
+        return None, "question 和 resume 至少要传一个"
+    return build_initial_state(question, history, system=system), None
 
 
 async def run_ticket_agent(
-    question: str,
+    question: str | None,
     tool_context: ToolContext,
     *,
     history: Sequence[Mapping[str, Any]] | None = None,
@@ -599,25 +712,41 @@ async def run_ticket_agent(
     max_steps: int | None = None,
     timeout_s: float | None = None,
     system: str | None = None,
+    thread_id: str | None = None,
+    resume: Any = None,
 ) -> AgentRunResult:
-    """非流式跑一次 Agent 图，返回最终回答和调用记录（终端演示/测试用）。"""
+    """非流式跑一次 Agent 图，返回最终回答和调用记录（终端演示/测试用）。
+
+    - 传了 thread_id 时，每一步状态会存进 Postgres 的 checkpoint 表
+    - 遇到需要人工审批的工具时图会暂停，返回 interrupted=True 和 approval_request；
+      人工决定后用同一 thread_id、传 resume={"approved": True/False, "comment": "..."}、
+      question 传 None 再次调用，图从暂停处继续
+    """
+    graph_input, error = _build_graph_input(question, history, system, resume, thread_id)
+    if error:
+        raise ValueError(error)
     settings = get_settings()
     timeout = timeout_s if timeout_s is not None else settings.agent_timeout_s
     ctx = _build_context(tool_context, tools=tools, max_steps=max_steps)
-    initial = build_initial_state(question, history, system=system)
+    graph, config = await _resolve_graph_and_config(thread_id)
     async with asyncio.timeout(timeout):
-        final = await get_agent_graph().ainvoke(initial, context=ctx)
+        final = await graph.ainvoke(graph_input, config=config, context=ctx)
+
+    interrupts = final.get("__interrupt__") if isinstance(final, Mapping) else None
+    pending = interrupts[0] if interrupts else None
     return AgentRunResult(
         answer=final.get("final_answer", ""),
         tool_calls=list(final.get("tool_records", [])),
         llm_calls=int(final.get("steps", 0)),
         stopped_reason=final.get("stopped_reason"),
         needs_ticket=bool(final.get("needs_ticket", False)),
+        interrupted=pending is not None,
+        approval_request=_approval_event(pending) if pending is not None else None,
     )
 
 
 async def stream_ticket_agent(
-    question: str,
+    question: str | None,
     tool_context: ToolContext,
     *,
     history: Sequence[Mapping[str, Any]] | None = None,
@@ -625,31 +754,49 @@ async def stream_ticket_agent(
     max_steps: int | None = None,
     timeout_s: float | None = None,
     system: str | None = None,
+    thread_id: str | None = None,
+    resume: Any = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """流式跑 Agent 图：原样转发节点推的 custom 事件，最后补一条 final 事件。
 
     整轮超时（agent_timeout_s）在这里兜底：超时发一条 error 事件后结束。
+    传了 thread_id 时，每一步状态会存进 Postgres 的 checkpoint 表。
+    遇到人工审批会推一条 approval_required 事件后结束本轮（不发 final，因为还没跑完）；
+    审批完成后用同一 thread_id + resume=... 再调一次，接着往下推。
     """
+    graph_input, error = _build_graph_input(question, history, system, resume, thread_id)
+    if error:
+        yield {"type": "error", "message": error}
+        return
+
     settings = get_settings()
     timeout = timeout_s if timeout_s is not None else settings.agent_timeout_s
     ctx = _build_context(tool_context, tools=tools, max_steps=max_steps)
-    initial = build_initial_state(question, history, system=system)
+    graph, config = await _resolve_graph_and_config(thread_id)
 
     final_answer = ""
     stopped_reason: str | None = None
     needs_ticket = False
     llm_calls = 0
+    interrupted = False
 
     try:
         async with asyncio.timeout(timeout):
-            async for mode, chunk in get_agent_graph().astream(
-                initial,
+            async for mode, chunk in graph.astream(
+                graph_input,
+                config=config,
                 context=ctx,
                 stream_mode=["custom", "updates"],
             ):
                 if mode == "custom":
                     yield chunk
                 elif mode == "updates":
+                    # 图被 interrupt() 暂停：LangGraph 用一个 "__interrupt__" 键把暂停请求推出来
+                    if "__interrupt__" in chunk:
+                        for item in chunk["__interrupt__"] or ():
+                            interrupted = True
+                            yield _approval_event(item)
+                        continue
                     for update in chunk.values():
                         if not update:
                             continue
@@ -664,6 +811,10 @@ async def stream_ticket_agent(
     except TimeoutError:
         logger.warning("Agent 运行超时（%s 秒），中止", timeout)
         yield {"type": "error", "message": f"Agent 运行超时（超过 {timeout:g} 秒），已中止。"}
+        return
+
+    if interrupted:
+        # 暂停在等审批：本轮没有最终回答，不发 final（调用方看 approval_required 事件）
         return
 
     yield {

@@ -52,7 +52,11 @@ def test_default_tool_schemas() -> None:
         "create_ticket",
         "check_order",
         "escalate_to_human",
+        "refund_order",
     ]
+    # 只有退款工具需要人工审批，其它只读/低风险工具保持免审批
+    assert tools["refund_order"].requires_approval is True
+    assert all(not tool.requires_approval for name, tool in tools.items() if name != "refund_order")
 
     create = tools["create_ticket"].to_openai_tool()["function"]
     assert create["description"]

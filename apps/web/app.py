@@ -60,6 +60,8 @@ def init_state() -> None:
         "current_conv": None,
         "messages": [],
         "agent_mode": False,
+        # 危险工具暂停时存下 approval_required 事件；审批完成后清回 None
+        "pending_approval": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -128,10 +130,24 @@ def stream_chat(conversation_id: str, message: str):
             yield event["delta"]
 
 
-def stream_agent_events(conversation_id: str, message: str):
-    """调用 /v1/agent/chat，把 SSE 拆成一个个事件 dict（route / tool_start / ...）。"""
+def stream_agent_events(
+    conversation_id: str,
+    message: str | None = None,
+    *,
+    thread_id: str | None = None,
+    approval: dict | None = None,
+):
+    """调用 /v1/agent/chat，把 SSE 拆成一个个事件 dict（route / tool_start / ...）。
+
+    普通提问传 message；恢复人工审批传 thread_id + approval（不传 message）。
+    """
     headers = {"Authorization": f"Bearer {st.session_state.token}"}
-    payload = {"conversation_id": conversation_id, "message": message}
+    payload: dict = {"conversation_id": conversation_id}
+    if approval is not None:
+        payload["thread_id"] = thread_id
+        payload["approval"] = approval
+    else:
+        payload["message"] = message
 
     with get_client().stream("POST", "/v1/agent/chat", json=payload, headers=headers) as resp:
         if resp.is_error:
@@ -176,19 +192,38 @@ def describe_agent_event(event: dict) -> str | None:
                 f"🎫 **建单判断**：需要建单「{event.get('title', '')}」—— {event.get('reason', '')}"
             )
         return f"🎫 **建单判断**：不需要建单—— {event.get('reason', '')}"
+    if kind == "approval_required":
+        return (
+            f"⏸️ **等待人工审批**：工具 `{event.get('name')}`，参数 `{event.get('arguments', '')}`"
+        )
     if kind == "error":
         return f"⚠️ **出错**：{event.get('message', '')}"
     return None
 
 
-def show_agent_reply(conversation_id: str, prompt: str) -> str | None:
-    """消费 Agent 事件流：步骤边到边显示，最后写出回答；失败返回 None。"""
+def run_agent_stream(
+    conversation_id: str,
+    *,
+    message: str | None = None,
+    thread_id: str | None = None,
+    approval: dict | None = None,
+) -> tuple[str | None, dict | None]:
+    """消费一段 Agent 事件流（新问题或审批恢复）：步骤边收边显示。
+
+    返回 (final_reply, approval_request)：
+    - 正常跑完：final_reply 是回答，approval_request 为 None
+    - 图暂停等审批：final_reply 为 None，approval_request 是 approval_required 事件
+    - 出错：显示错误并返回 (None, None)
+    """
     final_reply = ""
+    approval_request: dict | None = None
     had_error = False
     step_count = 0
     with st.status("Agent 正在处理…", expanded=True) as status:
         try:
-            for event in stream_agent_events(conversation_id, prompt):
+            for event in stream_agent_events(
+                conversation_id, message, thread_id=thread_id, approval=approval
+            ):
                 kind = event.get("type")
                 if kind == "final":
                     final_reply = str(event.get("content") or "")
@@ -197,29 +232,68 @@ def show_agent_reply(conversation_id: str, prompt: str) -> str | None:
                 if line:
                     status.write(line)
                     step_count += 1
-                if kind == "error":
+                if kind == "approval_required":
+                    approval_request = event
+                elif kind == "error":
                     had_error = True
         except httpx.HTTPStatusError as exc:
             status.update(label="Agent 请求失败", state="error")
             back_to_login_if_expired(exc)
             st.error(read_error(exc))
-            return None
+            return None, None
         except (httpx.HTTPError, RuntimeError) as exc:
             status.update(label="Agent 请求失败", state="error")
             st.error(f"对话失败：{exc}")
-            return None
+            return None, None
 
         if had_error:
             status.update(label="Agent 处理出错", state="error", expanded=True)
+        elif approval_request is not None:
+            status.update(label="⏸️ 等待人工审批", state="error", expanded=True)
         elif step_count:
             status.update(label=f"Agent 步骤（{step_count} 步）", state="complete", expanded=False)
         else:
             status.update(label="Agent 直接回答", state="complete", expanded=False)
 
     if had_error:
-        return None
+        return None, None
+    if approval_request is not None:
+        return None, approval_request
     st.markdown(final_reply or "（没有返回内容）")
-    return final_reply
+    return final_reply, None
+
+
+def show_approval_panel(conversation_id: str, pending: dict) -> None:
+    """图暂停在危险工具前：给用户「批准 / 拒绝」按钮，点了就把决定发回后端恢复。"""
+    thread_id = str(pending.get("thread_id") or "")
+    st.warning(
+        f"⚠️ 工具 `{pending.get('name')}` 需要你人工审批后才会执行\n\n"
+        f"参数：`{pending.get('arguments', '')}`"
+    )
+    comment = st.text_input("审批备注（可选）", key=f"approval-comment-{thread_id}")
+    approve_col, reject_col = st.columns(2)
+    decision: bool | None = None
+    if approve_col.button("✅ 批准执行", key=f"approve-{thread_id}"):
+        decision = True
+    if reject_col.button("❌ 拒绝", key=f"reject-{thread_id}"):
+        decision = False
+    if decision is None:
+        return
+
+    reply, next_request = run_agent_stream(
+        conversation_id,
+        thread_id=thread_id,
+        approval={"approved": decision, "comment": comment.strip()},
+    )
+    if reply is None and next_request is None:
+        # 出错提示已经显示；保留审批面板方便再点一次
+        return
+
+    st.session_state.pending_approval = next_request
+    with contextlib.suppress(httpx.HTTPError):
+        load_messages(conversation_id)
+        load_conversations()
+    st.rerun()
 
 
 # ---------- 页面 ----------
@@ -319,6 +393,12 @@ def show_chat() -> None:
         with st.chat_message(msg["role"]):
             st.write(msg["content"])
 
+    pending = st.session_state.pending_approval
+    if pending and pending.get("conversation_id") == conv_id:
+        # 这个会话有危险操作在等审批：先显示审批面板，处理完再继续聊
+        show_approval_panel(conv_id, pending)
+        return
+
     prompt = st.chat_input("输入你的问题")
     if not prompt:
         return
@@ -328,7 +408,15 @@ def show_chat() -> None:
 
     with st.chat_message("assistant"):
         if st.session_state.agent_mode:
-            reply = show_agent_reply(conv_id, prompt)
+            reply, approval_request = run_agent_stream(conv_id, message=prompt)
+            if approval_request is not None:
+                # 图暂停了：用户消息已经落库，记下待审批请求后重画，让审批面板出现
+                approval_request["conversation_id"] = conv_id
+                st.session_state.pending_approval = approval_request
+                with contextlib.suppress(httpx.HTTPError):
+                    load_messages(conv_id)
+                    load_conversations()
+                st.rerun()
             if reply is None:
                 return
         else:

@@ -32,6 +32,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # 再拷源码，装项目本身（可编辑安装，.pth 指向 /app）
 COPY apps ./apps
 COPY packages ./packages
+COPY mcp_servers ./mcp_servers
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
 
@@ -54,6 +55,7 @@ WORKDIR /app
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
 COPY --chown=app:app apps ./apps
 COPY --chown=app:app packages ./packages
+COPY --chown=app:app mcp_servers ./mcp_servers
 # 迁移脚本（容器启动时要跑 alembic upgrade head）
 COPY --chown=app:app alembic ./alembic
 COPY --chown=app:app alembic.ini ./

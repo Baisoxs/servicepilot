@@ -25,6 +25,8 @@ dependencies = [
     "email-validator>=2.2",
     "redis>=5.0",
     "langgraph>=1.0",
+    "langgraph-checkpoint-postgres>=3.3.0",
+    "mcp>=2.4.1",
 ]
 
 [project.optional-dependencies]
@@ -39,7 +41,7 @@ web = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["apps*", "packages*"]
+include = ["apps*", "packages*", "mcp_servers*"]
 
 [tool.ruff]
 line-length = 100
