@@ -88,6 +88,7 @@ async def test_agent_loop_executes_tool_and_returns_answer() -> None:
             "create_ticket",
             "check_order",
             "escalate_to_human",
+            "refund_order",
         ]
     finally:
         unregister_order(order_id)

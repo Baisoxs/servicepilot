@@ -11,19 +11,20 @@ from typing import Any
 
 from packages.agent.tools.base import Tool
 from packages.agent.tools.escalate import escalate_to_human_tool
-from packages.agent.tools.orders import check_order_tool
+from packages.agent.tools.orders import check_order_tool, refund_order_tool
 from packages.agent.tools.search_docs import search_docs_tool
 from packages.agent.tools.tickets import create_ticket_tool, get_ticket_tool
 
 
 def default_tools() -> list[Tool[Any]]:
-    """W5 要求的 5 个工具。"""
+    """W5 的 5 个工具 + W7 的退款工具（requires_approval=True，执行前要人工审批）。"""
     return [
         search_docs_tool,
         get_ticket_tool,
         create_ticket_tool,
         check_order_tool,
         escalate_to_human_tool,
+        refund_order_tool,
     ]
 
 

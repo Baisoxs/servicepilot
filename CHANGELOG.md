@@ -19,10 +19,18 @@
 - Streamlit 前端「Agent 模式」开关：实时显示 Agent 步骤面板
 - 终端演示 `make agent-w6`（`scripts/w6_agent_demo.py`），逐条打印步骤事件
 - 测试：工具层、手写循环、结构化输出、非流式补全、LangGraph 图、Agent 接口（全量 121 passed）
+- 持久化（W7）：LangGraph Postgres Checkpointer（`langgraph-checkpoint-postgres`，按事件循环缓存连接池，自动建 checkpoint 表）；Agent 图支持 `thread_id` 存档
+- 人工审批（HITL）：`refund_order` 退款工具标 `requires_approval=True`，执行前 `interrupt()` 暂停；新事件 `approval_required`，`POST /v1/agent/chat` 支持带 `thread_id + approval{approved, comment}` 恢复，拒绝时不执行工具并把失败结果回传模型；Streamlit 前端新增审批面板（批准 / 拒绝 + 备注）
+- 自建 MCP server `mcp_servers/service_tools`：`search_knowledge_base` / `get_order_status` / `track_shipment` 三个只读工具，支持 stdio 与 Streamable HTTP（`python -m mcp_servers.service_tools.server [--http]`）
+- MCP client `packages/agent/mcp_client.py`：长连接缓存、`McpTool` 适配器（远端 `inputSchema` 直接给模型）、`discover_mcp_tools` / `load_mcp_tools`，可接自建 server 与外部 `mcp-server-fetch`
+- 终端演示 `make mcp-demo` / `make agent-mcp`（`scripts/w7_mcp_demo.py`）
+- 测试：Checkpointer、人工审批、审批接口、MCP server（含 stdio 外部客户端调用）、MCP client（含真实图调用 MCP 工具、外部 fetch server 发现）（全量 143 passed）
 
 ### 变更
 
-- 新增依赖 `langgraph>=1.0`（附带 `langchain-core` 等）
+- 新增依赖 `langgraph>=1.0`（附带 `langchain-core` 等）、`langgraph-checkpoint-postgres>=3.3.0`、`mcp>=2.4.1`
+- 默认工具从 5 个增加到 6 个：新增 `refund_order`（需人工审批）
+- Agent 接口新问题由服务端生成 `thread_id`（`<conversation_id>:<hex>`）存档；工具名重复校验沿用 `ToolRegistry`，MCP 工具统一加 `{server}__` 前缀
 
 ## [0.1.0] - 2026-11-27
 

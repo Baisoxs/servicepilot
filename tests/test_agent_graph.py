@@ -123,6 +123,7 @@ async def test_classify_skips_retrieval_and_agent_answers_directly(monkeypatch) 
         "create_ticket",
         "check_order",
         "escalate_to_human",
+        "refund_order",
     ]
 
 
